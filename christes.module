@@ -1,7 +1,9 @@
 <?php
 
+use Drupal\Component\Uuid\Uuid;
 use Drupal\Core\Datetime\DrupalDateTime;
 use Drupal\user\Entity\User;
+use Drupal\user\UserInterface;
 use Drupal\Core\Form\FormStateInterface;
 
 /**
@@ -153,4 +155,59 @@ function christes_user_presave(Drupal\user\UserInterface $user) {
     $value = $user->get('field_codice_fiscale')->value;
     $user->set('field_codice_fiscale', mb_strtoupper($value, 'UTF-8'));
   }
+}
+
+/**
+ * Implements hook_user_insert().
+ *
+ * Auto Username mette nel form di registrazione un nome provvisorio (un
+ * UUID) e lo sostituisce con nome.cognome dopo il salvataggio, ma salta chi
+ * ha il permesso «bypass auto_username»: il ruolo amministratore ha tutti i
+ * permessi, quindi gli amministratori restavano con l'UUID come nome utente,
+ * anche nella mail di benvenuto. Qui si genera il nome anche per loro.
+ * Christes viene dopo auto_username, quindi trova il nome già sistemato
+ * quando auto_username l'ha fatto.
+ */
+function christes_user_insert(UserInterface $account) {
+  christes_sostituisci_nome_provvisorio($account);
+}
+
+/**
+ * Implements hook_user_update().
+ */
+function christes_user_update(UserInterface $account) {
+  christes_sostituisci_nome_provvisorio($account);
+}
+
+/**
+ * Sostituisce il nome utente provvisorio di Auto Username con quello generato.
+ *
+ * Interviene solo se il nome è ancora un UUID: un nome scelto a mano non si
+ * tocca.
+ *
+ * @return string|null
+ *   Il nuovo nome, o NULL se non è cambiato.
+ */
+function christes_sostituisci_nome_provvisorio(UserInterface $account): ?string {
+  if (!$account->id() || !Uuid::isValid((string) $account->getAccountName()) || !\Drupal::hasService('auto_username.utilities')) {
+    return NULL;
+  }
+  $nuovo = \Drupal::service('auto_username.utilities')->autoUsernameGenerateUsername($account);
+  $dati = ['username' => $nuovo, 'account' => $account];
+  \Drupal::moduleHandler()->alter('auto_username', $dati);
+  $nuovo = trim((string) $dati['username']);
+  // Senza nome e cognome il generatore rende di nuovo l'UUID: si lascia.
+  if ($nuovo === '' || Uuid::isValid($nuovo) || $nuovo === $account->getAccountName()) {
+    return NULL;
+  }
+  // Come fa auto_username: direttamente nella tabella, per non salvare di
+  // nuovo l'utente da dentro il suo salvataggio.
+  \Drupal::database()->update('users_field_data')
+    ->fields(['name' => $nuovo])
+    ->condition('uid', $account->id())
+    ->execute();
+  $account->setUsername($nuovo);
+  \Drupal::entityTypeManager()->getStorage('user')->resetCache([$account->id()]);
+  \Drupal::logger('christes')->notice('Nome utente provvisorio dell\'utente @uid sostituito con @nome.', ['@uid' => $account->id(), '@nome' => $nuovo]);
+  return $nuovo;
 }

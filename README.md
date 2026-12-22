@@ -33,7 +33,7 @@ Il comportamento è controllato da un'impostazione in **Amministrazione → Conf
 
 Il valore è salvato nella config `christes.settings` (chiave `hide_username_field`).
 
-> In fase di **registrazione** il campo nome utente è già gestito (nascosto/auto-generato) dal modulo **Auto Username** (`auto_username`), quindi qui non viene toccato.
+> In fase di **registrazione** il campo nome utente è già gestito (nascosto/auto-generato) dal modulo **Auto Username** (`auto_username`), quindi qui non viene toccato. Auto Username però non rinomina chi ha il permesso «bypass auto_username», cioè anche chi ha il ruolo amministratore (che ha tutti i permessi): quegli utenti restavano con il nome provvisorio (un UUID), anche nella mail di benvenuto. Dalla 2.2.1 Chrístes sostituisce il nome provvisorio con quello generato anche per loro, alla creazione e a ogni modifica; un nome scelto a mano non si tocca. L'aggiornamento `christes_update_10001` sistema gli utenti già creati così.
 
 ### 4. Notifica all'utente in creazione account
 Nel form di registrazione, l'opzione *"Notifica l'utente"* è preselezionata di default.

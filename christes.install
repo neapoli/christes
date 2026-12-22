@@ -29,6 +29,16 @@ function _christes_import_override_configs() {
 
 /**
  * Importa/sovrascrive configurazioni da config/optional/.
+ *
+ * Campi, istanze e visualizzazione del form sono entità di configurazione e
+ * si salvano come entità, come fa il core: è il salvataggio del
+ * FieldStorageConfig che crea le tabelle user__field_*. Scriverle
+ * direttamente nella tabella config lascia i campi senza tabelle con
+ * Drupal 11, che installa la config/optional del modulo dopo
+ * hook_install(): la trova già presente e la salta.
+ *
+ * Se la configurazione esiste già viene sovrascritta con i valori del file.
+ * Si salta, con un avviso, quella che richiede un modulo non attivo.
  */
 function _christes_import_optional_configs() {
   $optional_path = \Drupal::service('extension.list.module')
@@ -38,15 +48,73 @@ function _christes_import_optional_configs() {
     return;
   }
 
-  foreach (glob($optional_path . '*.yml') as $file_path) {
+  // Prima i campi, poi le istanze, poi il resto: l'ordine delle dipendenze.
+  $ordine = fn(string $file) => match (TRUE) {
+    str_starts_with(basename($file), 'field.storage.') => 0,
+    str_starts_with(basename($file), 'field.field.') => 1,
+    default => 2,
+  };
+  $files = glob($optional_path . '*.yml');
+  usort($files, fn($a, $b) => [$ordine($a), $a] <=> [$ordine($b), $b]);
+
+  $config_manager = \Drupal::service('config.manager');
+  $module_handler = \Drupal::moduleHandler();
+  $saltate = [];
+
+  foreach ($files as $file_path) {
     $config_name = basename($file_path, '.yml');
     $data = \Symfony\Component\Yaml\Yaml::parse(file_get_contents($file_path));
 
-    // FORZA la sovrascrittura anche se la config esiste già
-    \Drupal::configFactory()
-      ->getEditable($config_name)
-      ->setData($data)
-      ->save(TRUE);
+    // Si salta se manca un modulo, o se dipende da una configurazione di
+    // Chrístes già saltata (ad esempio l'istanza di un campo non creato).
+    $mancanti = array_merge(
+      array_filter($data['dependencies']['module'] ?? [], fn($modulo) => !$module_handler->moduleExists($modulo)),
+      array_intersect($data['dependencies']['config'] ?? [], $saltate),
+    );
+    if ($mancanti) {
+      $saltate[] = $config_name;
+      $variabili = [
+        '@config' => $config_name,
+        '@mancanti' => implode(', ', $mancanti),
+      ];
+      \Drupal::logger('christes')->warning('@config non installata, manca @mancanti.', $variabili);
+      \Drupal::messenger()->addWarning(t('Chrístes: @config non installata, manca @mancanti.', $variabili));
+      continue;
+    }
+
+    $entity_type_id = $config_manager->getEntityTypeIdByName($config_name);
+    if (!$entity_type_id) {
+      // Configurazione semplice: si scrive com'è.
+      \Drupal::configFactory()
+        ->getEditable($config_name)
+        ->setData($data)
+        ->save(TRUE);
+      continue;
+    }
+
+    /** @var \Drupal\Core\Config\Entity\ConfigEntityStorageInterface $storage */
+    $storage = \Drupal::entityTypeManager()->getStorage($entity_type_id);
+    $id = $storage->getIDFromConfigName($config_name, $storage->getEntityType()->getConfigPrefix());
+    try {
+      if ($entity = $storage->load($id)) {
+        // FORZA la sovrascrittura anche se la config esiste già.
+        $data['uuid'] = $entity->uuid();
+        $entity = $storage->updateFromStorageRecord($entity, $data);
+      }
+      else {
+        $data['uuid'] ??= \Drupal::service('uuid')->generate();
+        $entity = $storage->createFromStorageRecord($data);
+      }
+      $entity->save();
+    }
+    catch (\Exception $e) {
+      // Ad esempio un campo con dati il cui schema non si può più cambiare.
+      \Drupal::logger('christes')->error('@config non aggiornata: @messaggio', [
+        '@config' => $config_name,
+        '@messaggio' => $e->getMessage(),
+      ]);
+      \Drupal::messenger()->addError(t('Chrístes: @config non aggiornata, vedi il registro.', ['@config' => $config_name]));
+    }
   }
 }
 
@@ -72,4 +140,30 @@ function christes_install() {
   \Drupal::messenger()->addStatus(
     t('Modulo Chrístes installato. Tutte le configurazioni sono state applicate.')
   );
+}
+
+/**
+ * Nome utente per gli utenti rimasti con il nome provvisorio (UUID).
+ *
+ * Erano gli amministratori creati dal form: Auto Username non sostituiva il
+ * nome provvisorio per chi ha tutti i permessi.
+ */
+function christes_update_10001() {
+  // L'espressione va come parametro: nella query le graffe sono le tabelle.
+  $uid = \Drupal::database()->query('SELECT uid FROM {users_field_data} WHERE name REGEXP :uuid', [':uuid' => '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'])->fetchCol();
+  $sistemati = [];
+  $rimasti = [];
+  foreach (\Drupal\user\Entity\User::loadMultiple($uid) as $account) {
+    if ($nome = christes_sostituisci_nome_provvisorio($account)) {
+      $sistemati[] = $account->id() . ' → ' . $nome;
+    }
+    else {
+      $rimasti[] = $account->id();
+    }
+  }
+  if (!$uid) {
+    return t('Nessun utente con il nome provvisorio.');
+  }
+  return t('Nomi utente sistemati: @sistemati.', ['@sistemati' => $sistemati ? implode(', ', $sistemati) : t('nessuno')])
+    . ($rimasti ? ' ' . t('Senza nome e cognome, da sistemare a mano: utenti @rimasti.', ['@rimasti' => implode(', ', $rimasti)]) : '');
 }
